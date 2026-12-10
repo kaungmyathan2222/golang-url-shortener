@@ -11,9 +11,63 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
+
+type PostURLRequest struct {
+	URL  string `json:"url"`
+	Code string `json:"code"`
+}
+
+type GetURLResponse struct {
+	URL  string `json:"url"`
+	Code string `json:"code"`
+}
+
+type Store interface {
+	Save(code, url string) error
+	Get(code string) (string, error)
+}
+
+type MemoryStore struct {
+	mu   sync.RWMutex
+	data map[string]string
+}
+
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{
+		data: make(map[string]string),
+		mu:   sync.RWMutex{},
+	}
+}
+
+func (store *MemoryStore) Get(code string) (string, error) {
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	result, ok := store.data[code]
+
+	if !ok {
+		return "", fmt.Errorf("URL with given code(%s) not found in db", code)
+	}
+
+	return result, nil
+}
+
+func (store *MemoryStore) Save(code, url string) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	store.data[code] = url
+	return nil
+}
+
+func Save(code, url string) error {
+	return nil
+}
 
 func getEnv(key, fallback string) string {
 	if val, ok := os.LookupEnv(key); ok {
@@ -34,10 +88,11 @@ func main() {
 	mux := http.NewServeMux()
 	HOST := getEnv("HOST", "localhost")
 	PORT := fmt.Sprintf(":%s", getEnv("PORT", "8080"))
-
+	store := NewMemoryStore()
 	mux.HandleFunc("GET /hello", getHello)
 	mux.HandleFunc("GET /healthz", getHealthz)
-
+	mux.HandleFunc("GET /url", getURL(store))
+	mux.HandleFunc("POST /url", saveURL(store))
 	slog.Info(
 		"server starting",
 		"url", fmt.Sprintf("http://%s%s", HOST, PORT),
@@ -81,4 +136,74 @@ type HealthzPayload struct {
 func getHealthz(w http.ResponseWriter, r *http.Request) {
 	slog.Info("getHealthz")
 	writeJSON(w, 200, HealthzPayload{Message: "up"})
+}
+
+func getURL(store *MemoryStore) func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		code := r.URL.Query().Get("code")
+		if code == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": "missing 'code' query parameter",
+			})
+			return
+		}
+		url, err := store.Get(code)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{
+				"error": err.Error(),
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, GetURLResponse{
+			URL:  url,
+			Code: code,
+		})
+	}
+}
+
+func saveURL(store *MemoryStore) func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		defer r.Body.Close()
+
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+
+		var req PostURLRequest
+		if err := dec.Decode(&req); err != nil {
+			var maxBytesErr *http.MaxBytesError
+			switch {
+			case errors.Is(err, io.EOF):
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "request body must not be empty"})
+			case errors.As(err, &maxBytesErr):
+				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
+			default:
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
+			}
+			return
+		}
+
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "body must only contain a single JSON object"})
+			return
+		}
+		if req.URL == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "'url' is required"})
+			return
+		}
+
+		if req.Code == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "'code' is required"})
+			return
+		}
+
+		if err := store.Save(req.Code, req.URL); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "something went wrong while saving"})
+			return
+		}
+
+		writeJSON(w, http.StatusCreated, map[string]string{
+			"url": req.URL,
+		})
+	}
 }
