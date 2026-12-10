@@ -26,6 +26,9 @@ type GetURLResponse struct {
 	Code string `json:"code"`
 }
 
+// ErrNotFound is returned by Store.Get when the code has never been saved.
+var ErrNotFound = errors.New("code not found")
+
 type Store interface {
 	Save(code, url string) error
 	Get(code string) (string, error)
@@ -39,19 +42,18 @@ type MemoryStore struct {
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
 		data: make(map[string]string),
-		mu:   sync.RWMutex{},
 	}
 }
 
 func (store *MemoryStore) Get(code string) (string, error) {
 
-	store.mu.Lock()
-	defer store.mu.Unlock()
+	store.mu.RLock()
+	defer store.mu.RUnlock()
 
 	result, ok := store.data[code]
 
 	if !ok {
-		return "", fmt.Errorf("URL with given code(%s) not found in db", code)
+		return "", ErrNotFound
 	}
 
 	return result, nil
@@ -62,10 +64,6 @@ func (store *MemoryStore) Save(code, url string) error {
 	defer store.mu.Unlock()
 
 	store.data[code] = url
-	return nil
-}
-
-func Save(code, url string) error {
 	return nil
 }
 
@@ -138,7 +136,7 @@ func getHealthz(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, HealthzPayload{Message: "up"})
 }
 
-func getURL(store *MemoryStore) func(w http.ResponseWriter, r *http.Request) {
+func getURL(store Store) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		code := r.URL.Query().Get("code")
 		if code == "" {
@@ -148,9 +146,17 @@ func getURL(store *MemoryStore) func(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		url, err := store.Get(code)
-		if err != nil {
+		if errors.Is(err, ErrNotFound) {
 			writeJSON(w, http.StatusNotFound, map[string]string{
-				"error": err.Error(),
+				"error": "short code not found",
+			})
+			return
+		}
+		if err != nil {
+			// A store failure is ours, not the caller's: log the detail, return none.
+			slog.Error("store get failed", "error", err, "code", code)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{
+				"error": "internal error",
 			})
 			return
 		}
@@ -161,7 +167,7 @@ func getURL(store *MemoryStore) func(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func saveURL(store *MemoryStore) func(w http.ResponseWriter, r *http.Request) {
+func saveURL(store Store) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		defer r.Body.Close()
