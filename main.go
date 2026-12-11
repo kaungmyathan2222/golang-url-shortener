@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -16,9 +18,13 @@ import (
 	"time"
 )
 
-type PostURLRequest struct {
-	URL  string `json:"url"`
+type ShortenRequest struct {
+	URL string `json:"url"`
+}
+
+type ShortenResponse struct {
 	Code string `json:"code"`
+	URL  string `json:"url"`
 }
 
 type GetURLResponse struct {
@@ -28,6 +34,10 @@ type GetURLResponse struct {
 
 // ErrNotFound is returned by Store.Get when the code has never been saved.
 var ErrNotFound = errors.New("code not found")
+
+// ErrCodeTaken is returned by Store.Save when the code is already in use.
+// Save never overwrites: a collision must not silently steal someone else's link.
+var ErrCodeTaken = errors.New("code already in use")
 
 type Store interface {
 	Save(code, url string) error
@@ -63,6 +73,11 @@ func (store *MemoryStore) Save(code, url string) error {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 
+	// Must be inside the lock: check-then-save from the caller is a race.
+	if _, taken := store.data[code]; taken {
+		return ErrCodeTaken
+	}
+
 	store.data[code] = url
 	return nil
 }
@@ -90,7 +105,7 @@ func main() {
 	mux.HandleFunc("GET /hello", getHello)
 	mux.HandleFunc("GET /healthz", getHealthz)
 	mux.HandleFunc("GET /url", getURL(store))
-	mux.HandleFunc("POST /url", saveURL(store))
+	mux.HandleFunc("POST /shorten", shortenURL(store))
 	slog.Info(
 		"server starting",
 		"url", fmt.Sprintf("http://%s%s", HOST, PORT),
@@ -167,7 +182,33 @@ func getURL(store Store) func(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func saveURL(store Store) func(w http.ResponseWriter, r *http.Request) {
+// codeLength is 8 base32 characters: 40 bits, enough that collisions are rare
+// and the retry loop below effectively never runs twice.
+const codeLength = 8
+
+// newCode returns a cryptographically random short code. crypto/rand, not
+// math/rand: predictable codes would let anyone enumerate every stored link.
+func newCode() string {
+	return rand.Text()[:codeLength]
+}
+
+// validateURL accepts only absolute http(s) URLs. Without this check a stored
+// "javascript:..." URL turns the redirect endpoint into an XSS vector.
+func validateURL(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", errors.New("'url' is not a valid URL")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", errors.New("'url' must start with http:// or https://")
+	}
+	if u.Host == "" {
+		return "", errors.New("'url' must include a host")
+	}
+	return u.String(), nil
+}
+
+func shortenURL(store Store) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		defer r.Body.Close()
@@ -175,7 +216,7 @@ func saveURL(store Store) func(w http.ResponseWriter, r *http.Request) {
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
 
-		var req PostURLRequest
+		var req ShortenRequest
 		if err := dec.Decode(&req); err != nil {
 			var maxBytesErr *http.MaxBytesError
 			switch {
@@ -189,27 +230,38 @@ func saveURL(store Store) func(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if err := dec.Decode(&struct{}{}); err != io.EOF {
+		if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "body must only contain a single JSON object"})
 			return
 		}
+
 		if req.URL == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "'url' is required"})
 			return
 		}
 
-		if req.Code == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "'code' is required"})
+		target, err := validateURL(req.URL)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
 
-		if err := store.Save(req.Code, req.URL); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "something went wrong while saving"})
+		// Retry only on collision; any other store error is a real failure.
+		var code string
+		for attempt := 0; attempt < 5; attempt++ {
+			code = newCode()
+			err = store.Save(code, target)
+			if !errors.Is(err, ErrCodeTaken) {
+				break
+			}
+			slog.Warn("short code collision, retrying", "code", code, "attempt", attempt+1)
+		}
+		if err != nil {
+			slog.Error("store save failed", "error", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 			return
 		}
 
-		writeJSON(w, http.StatusCreated, map[string]string{
-			"url": req.URL,
-		})
+		writeJSON(w, http.StatusCreated, ShortenResponse{Code: code, URL: target})
 	}
 }

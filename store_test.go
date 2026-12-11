@@ -35,21 +35,24 @@ func TestMemoryStoreGetMissing(t *testing.T) {
 	}
 }
 
-func TestMemoryStoreOverwrite(t *testing.T) {
+func TestMemoryStoreSaveRefusesDuplicate(t *testing.T) {
 	s := NewMemoryStore()
 	if err := s.Save("abc", "https://first.example"); err != nil {
-		t.Fatalf("Save: %v", err)
-	}
-	if err := s.Save("abc", "https://second.example"); err != nil {
-		t.Fatalf("Save: %v", err)
+		t.Fatalf("first Save: %v", err)
 	}
 
+	err := s.Save("abc", "https://second.example")
+	if !errors.Is(err, ErrCodeTaken) {
+		t.Fatalf("second Save: err = %v, want ErrCodeTaken", err)
+	}
+
+	// The original must survive: a refused save must not have changed anything.
 	got, err := s.Get("abc")
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	if got != "https://second.example" {
-		t.Errorf("after overwrite got %q, want the second URL", got)
+	if got != "https://first.example" {
+		t.Errorf("after refused overwrite got %q, want the first URL", got)
 	}
 }
 
@@ -68,3 +71,44 @@ func TestMemoryStoreConcurrent(t *testing.T) {
 
 // MemoryStore must satisfy Store: this fails to compile if it ever stops doing so.
 var _ Store = (*MemoryStore)(nil)
+
+func TestNewCodeLengthAndUniqueness(t *testing.T) {
+	seen := make(map[string]bool)
+	for i := 0; i < 1000; i++ {
+		code := newCode()
+		if len(code) != codeLength {
+			t.Fatalf("newCode() = %q, length %d, want %d", code, len(code), codeLength)
+		}
+		if seen[code] {
+			t.Fatalf("newCode() returned duplicate %q within 1000 calls", code)
+		}
+		seen[code] = true
+	}
+}
+
+func TestValidateURL(t *testing.T) {
+	good := []string{
+		"https://example.com",
+		"http://example.com/a/b?c=d",
+		"https://sub.example.co.th/path",
+	}
+	for _, raw := range good {
+		if _, err := validateURL(raw); err != nil {
+			t.Errorf("validateURL(%q) = %v, want nil", raw, err)
+		}
+	}
+
+	bad := []string{
+		"javascript:alert(1)",     // XSS via the redirect endpoint
+		"data:text/html,<script>", // same
+		"ftp://example.com",       // not a web URL
+		"not a url",               // no scheme
+		"https://",                // no host
+		"",                        // empty
+	}
+	for _, raw := range bad {
+		if _, err := validateURL(raw); err == nil {
+			t.Errorf("validateURL(%q) = nil, want an error", raw)
+		}
+	}
+}
