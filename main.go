@@ -27,11 +27,6 @@ type ShortenResponse struct {
 	URL  string `json:"url"`
 }
 
-type GetURLResponse struct {
-	URL  string `json:"url"`
-	Code string `json:"code"`
-}
-
 // ErrNotFound is returned by Store.Get when the code has never been saved.
 var ErrNotFound = errors.New("code not found")
 
@@ -97,15 +92,22 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 		slog.Error("failed to encode json response", "error", err)
 	}
 }
-func main() {
+
+// newMux exists so tests can exercise routing, not just handlers: "GET /{code}"
+// sits at the root and must not swallow the literal routes above it.
+func newMux(store Store) *http.ServeMux {
 	mux := http.NewServeMux()
-	HOST := getEnv("HOST", "localhost")
-	PORT := fmt.Sprintf(":%s", getEnv("PORT", "8080"))
-	store := NewMemoryStore()
 	mux.HandleFunc("GET /hello", getHello)
 	mux.HandleFunc("GET /healthz", getHealthz)
-	mux.HandleFunc("GET /url", getURL(store))
 	mux.HandleFunc("POST /shorten", shortenURL(store))
+	mux.HandleFunc("GET /{code}", redirect(store))
+	return mux
+}
+
+func main() {
+	HOST := getEnv("HOST", "localhost")
+	PORT := fmt.Sprintf(":%s", getEnv("PORT", "8080"))
+	mux := newMux(NewMemoryStore())
 	slog.Info(
 		"server starting",
 		"url", fmt.Sprintf("http://%s%s", HOST, PORT),
@@ -151,16 +153,13 @@ func getHealthz(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, HealthzPayload{Message: "up"})
 }
 
-func getURL(store Store) func(w http.ResponseWriter, r *http.Request) {
+// redirect resolves a short code and sends the caller on. 302 and not 301:
+// browsers cache a 301 indefinitely, so a wrong target would be permanent for
+// anyone who had already followed the link once.
+func redirect(store Store) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
-		code := r.URL.Query().Get("code")
-		if code == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{
-				"error": "missing 'code' query parameter",
-			})
-			return
-		}
-		url, err := store.Get(code)
+		code := r.PathValue("code")
+		target, err := store.Get(code)
 		if errors.Is(err, ErrNotFound) {
 			writeJSON(w, http.StatusNotFound, map[string]string{
 				"error": "short code not found",
@@ -175,10 +174,7 @@ func getURL(store Store) func(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		writeJSON(w, http.StatusOK, GetURLResponse{
-			URL:  url,
-			Code: code,
-		})
+		http.Redirect(w, r, target, http.StatusFound)
 	}
 }
 

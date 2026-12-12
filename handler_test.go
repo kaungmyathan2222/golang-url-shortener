@@ -65,3 +65,58 @@ func TestShortenHappyPath(t *testing.T) {
 		t.Errorf("stored %q, want %q", stored, got.URL)
 	}
 }
+
+func TestRedirectSendsCallerToStoredURL(t *testing.T) {
+	store := NewMemoryStore()
+	if err := store.Save("ABCDEFGH", "https://example.com/target?a=1"); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	newMux(store).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ABCDEFGH", nil))
+
+	if rec.Code != http.StatusFound {
+		t.Fatalf("status = %d, want 302; body: %s", rec.Code, rec.Body)
+	}
+	if got := rec.Header().Get("Location"); got != "https://example.com/target?a=1" {
+		t.Errorf("Location = %q, want the stored URL", got)
+	}
+}
+
+func TestRedirectUnknownCodeIs404(t *testing.T) {
+	rec := httptest.NewRecorder()
+	newMux(NewMemoryStore()).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/NOPENOPE", nil))
+
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want 404", rec.Code)
+	}
+}
+
+// The wildcard route lives at the root, so every literal route is one
+// specificity rule away from being swallowed by it.
+func TestLiteralRoutesSurviveTheWildcard(t *testing.T) {
+	mux := newMux(NewMemoryStore())
+
+	for _, path := range []string{"/hello", "/healthz"} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Errorf("GET %s = %d, want 200 (wildcard swallowed it?)", path, rec.Code)
+		}
+	}
+
+	// "/" has no segment for {code} to match, so it must not reach the handler.
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("GET / = %d, want 404", rec.Code)
+	}
+
+	// POST /shorten must still be reachable; the wildcard is GET-only.
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/shorten",
+		strings.NewReader(`{"url":"https://example.com"}`)))
+	if rec.Code != http.StatusCreated {
+		t.Errorf("POST /shorten = %d, want 201; body: %s", rec.Code, rec.Body)
+	}
+}
