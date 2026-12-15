@@ -120,3 +120,38 @@ func TestLiteralRoutesSurviveTheWildcard(t *testing.T) {
 		t.Errorf("POST /shorten = %d, want 201; body: %s", rec.Code, rec.Body)
 	}
 }
+
+// Every route answers with the same {"error": ...} envelope, including the ones
+// nothing matched. Before the catch-all this returned ServeMux's plain text.
+func TestUnmatchedRoutesReturnJSON(t *testing.T) {
+	mux := newMux(NewMemoryStore())
+
+	cases := []struct {
+		method, path string
+	}{
+		{http.MethodGet, "/"},          // no segment for {code} to match
+		{http.MethodGet, "/a/b"},       // two segments
+		{http.MethodPost, "/whatever"}, // the wildcard is GET-only
+	}
+
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("%s %s = %d, want 404", tc.method, tc.path, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+			t.Errorf("%s %s Content-Type = %q, want JSON", tc.method, tc.path, ct)
+		}
+
+		var body map[string]string
+		if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
+			t.Errorf("%s %s body is not JSON: %v", tc.method, tc.path, err)
+			continue
+		}
+		if body["error"] == "" {
+			t.Errorf("%s %s body = %v, want an 'error' key", tc.method, tc.path, body)
+		}
+	}
+}

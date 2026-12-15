@@ -1,0 +1,3 @@
+# Built binary, if anyone runs `go build` without -o
+/golang-real-project
+/shortener
