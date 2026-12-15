@@ -1,0 +1,40 @@
+# Local development only. The credentials below are deliberately boring and
+# must never be reused anywhere real.
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: shortener
+      POSTGRES_PASSWORD: shortener
+      POSTGRES_DB: shortener
+    ports:
+      # Published so `go test` on the host can reach it via TEST_DATABASE_URL.
+      # 55432 and not 5432: a Postgres installed natively already owns 5432 on
+      # most dev machines, and the collision shows up as an auth failure
+      # against the wrong server rather than as a bind error.
+      - "55432:5432"
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+    healthcheck:
+      # Postgres starts, restarts once during init, then accepts connections.
+      # Without this the app would connect to the first, short-lived instance.
+      test: ["CMD-SHELL", "pg_isready -U shortener -d shortener"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  app:
+    build: .
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8080"
+      DATABASE_URL: postgres://shortener:shortener@db:5432/shortener?sslmode=disable
+    ports:
+      - "8080:8080"
+    depends_on:
+      db:
+        # Not just "started": the app exits if it cannot reach Postgres at boot.
+        condition: service_healthy
+
+volumes:
+  dbdata:
