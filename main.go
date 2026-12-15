@@ -101,13 +101,47 @@ func newMux(store Store) *http.ServeMux {
 	mux.HandleFunc("GET /healthz", getHealthz)
 	mux.HandleFunc("POST /shorten", shortenURL(store))
 	mux.HandleFunc("GET /{code}", redirect(store))
+	// Least specific of all, so it only sees what no route above claimed.
+	mux.HandleFunc("/", notFound)
 	return mux
+}
+
+// notFound answers everything no other route matched — "/" itself, a path with
+// two segments, a wrong method — in the same JSON shape as the rest of the API.
+// Without it ServeMux replies with its plain-text default, so a client parsing
+// our error envelope gets a surprise exactly when something has gone wrong.
+func notFound(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+}
+
+// newStore picks the backing store from the environment: Postgres when
+// DATABASE_URL is set, otherwise the in-memory map. Losing every link on
+// restart is a thing you opt into by leaving the variable unset.
+func newStore(ctx context.Context) (Store, error) {
+	dsn := getEnv("DATABASE_URL", "")
+	if dsn == "" {
+		slog.Warn("DATABASE_URL not set, using in-memory store; links are lost on restart")
+		return NewMemoryStore(), nil
+	}
+	slog.Info("connecting to postgres")
+	return NewPostgresStore(ctx, dsn)
 }
 
 func main() {
 	HOST := getEnv("HOST", "localhost")
 	PORT := fmt.Sprintf(":%s", getEnv("PORT", "8080"))
-	mux := newMux(NewMemoryStore())
+
+	store, err := newStore(context.Background())
+	if err != nil {
+		slog.Error("store unavailable", "error", err)
+		os.Exit(1)
+	}
+	// Not every Store owns a connection — only close the ones that do.
+	if closer, ok := store.(io.Closer); ok {
+		defer closer.Close()
+	}
+
+	mux := newMux(store)
 	slog.Info(
 		"server starting",
 		"url", fmt.Sprintf("http://%s%s", HOST, PORT),
